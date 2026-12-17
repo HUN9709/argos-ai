@@ -18,7 +18,7 @@
 통합 저장소 루트에서 다음 명령으로 호출한다.
 
 ```powershell
-python -B -c "from modules.ai.run import demo; print(demo()['result']['picks'])"
+python -B -c "from argos_modules import load; print(load('ai.run').demo()['result']['picks'])"
 ```
 
 ## 변경 절차

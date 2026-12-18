@@ -1,4 +1,27 @@
-# ARGOS · argos-ai · AI 모듈 · 선정 전략 비교와 학습 표본 검증
+# ARGOS · argos-ai · 종목 선정 비교와 매매·위험 정책 학습
+
+## 4단계 오프라인 강화학습
+
+[learning.py](learning.py)는 여러 종목의 5분봉과 1분봉을 보고 종목 공통 Q 표를 학습한다. 매매 정책은 유지·목표 비중 10%·청산을 제안한다. 별개로 학습하는 위험 정책은 규칙 전략의 매수 비중을 유지하거나 절반으로 줄이거나 매수를 보류한다. 두 정책 모두 주문 권한이 없다.
+
+이 저장소 루트에서 Python 표준 라이브러리만으로 실행한다. 키·로그인·네트워크 연결이 필요 없다.
+
+```powershell
+python -B learning.py
+python -B -m unittest test_learning -v
+python -B -m unittest discover
+```
+
+첫 명령은 상승하는 두 종목의 합성 시세 12개 시점을 시드 7로 학습해 통계와 첫 시점의 제안을 출력한다. 정책당 전이 264개는 인접한 11구간에 종목 2개와 반복 12회를 곱한 값이다. 이 예제는 학습과 추론을 확인한다. 수익성 평가는 상위 앱에서 훈련과 분리한 시세를 사용한다.
+
+| 호출 | 결과 |
+|---|---|
+| `train(sessions, seed, epochs=12, fee_bps=10, tax_bps=20)` | 훈련 구간으로 만든 `model`, `risk_model`, `stats`를 반환한다. 비용은 실험 가정이다. |
+| `validate(model, "trade")`, `validate(risk_model, "risk")` | JSON으로 복원한 표의 형식·종류·버전·검증값을 확인한다. 손상되면 `ValueError`가 발생한다. |
+| `propose(model, view, account, candidate)` | 새 종목도 같은 상태 표현을 쓴다. 미학습 상태는 유지하며 후보에서 제외된 종목은 추가 매수할 수 없다. |
+| `reduce_risk(risk_model, view, account, proposal)` | 규칙 전략의 원래 제안을 보존하고 별도 결과를 반환한다. 관망을 매수로 바꾸거나 고정 한도를 늘릴 수 없다. |
+
+두 제안 함수는 `intent`(유지 `keep`, 목표 비중 `target`, 자료 확인 필요 `missing`), `target_bps`(1bp는 0.01%포인트), `reason`을 반환한다. [개발 지침](DEVELOPMENT.md)에서 상태·보상·체결 가정을, [검증 시나리오](SCENARIOS.md)에서 예외별 기대 결과를 확인할 수 있다.
 
 ## 3단계 종목 선정 어댑터
 

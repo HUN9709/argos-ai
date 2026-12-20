@@ -1,5 +1,9 @@
 # ARGOS · argos-ai · 종목 선정 비교와 매매·위험 정책 학습
 
+## J·K · 정규장 학습
+
+`argos.regular_tape.v1`은 매일 최소 15분을 관측한 뒤 1·5·15·30분 중 한 주기로 판단한다. [학습기](learning.py)는 각 시점에 확정된 5분봉 3개와 1분봉 3개를 읽는다. 1분마다 판단할 때는 그 시점까지의 15분을 5분씩 묶는다. 정규장 학습은 `train(..., settle=...)`에 통합 앱의 분할 체결 함수를 전달해야 하며 기존 단일 체결용 `replay_step`은 정규장 자료를 거부한다. `python -B -m unittest test_regular_learning -v`로 [주기와 체결 분리](test_regular_learning.py)를 시험한다.
+
 ## 5.4 G · 학습 실험실
 
 [learning.py](learning.py)의 `train`과 `replay_step`은 동일한 모의 체결 규칙을 쓴다. 훈련에 쓰는 `slippage_bps`의 기본값은 기존 실험을 재현할 수 있게 0으로 유지했다. 학습 실험실에서 이 값을 바꾸면 훈련과 평가에 똑같이 적용한다. 비용, 훈련 시드, 기간 분리, 주문 차단과 버전 관리는 상위 ARGOS의 `RL_STUDIO.md`를 참고한다.

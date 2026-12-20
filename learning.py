@@ -13,6 +13,7 @@ import re
 
 VERSION = "argos.q5m.v1"
 PERIOD = timedelta(minutes=5)
+REGULAR = "argos.regular_tape.v1"
 INITIAL_CASH = 10_000_000
 CAP, LIMIT = 10, 1000
 ALPHA, GAMMA = .25, .90
@@ -29,6 +30,15 @@ def _instant(value):
             r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?\+09:00", value):
         raise ValueError("한국 표준시를 사용하세요.")
     return datetime.fromisoformat(value)
+
+
+def _period(frame):
+    if frame.get("data_version") != REGULAR:
+        return PERIOD
+    size = frame.get("interval_minutes")
+    if type(size) is not int or size not in (1, 5, 15, 30):
+        raise ValueError("지원하지 않는 정규장 판단 간격입니다.")
+    return timedelta(minutes=size)
 
 
 def _checked_window(rows, code, end, step, cutoff, cutoff_seq):
@@ -58,8 +68,10 @@ def _observe(view):
         code, end = view["symbol"], _instant(view["at"])
         cutoff = _instant(view.get("input_cutoff", view["at"]))
         seq = view.get("cutoff_seq")
-        if (not re.fullmatch(r"[0-9]{6}", code) or end.minute % 5 or end.second or end.microsecond
-                or not end <= cutoff < end + PERIOD or (seq is not None and not _integer(seq))
+        period = _period(view)
+        rolling = view.get("data_version") == REGULAR and view["interval_minutes"] == 1
+        if (not re.fullmatch(r"[0-9]{6}", code) or (not rolling and end.minute % 5) or end.second or end.microsecond
+                or not end <= cutoff < end + period or (seq is not None and not _integer(seq))
                 or view["ready"] is not True):
             return None
         bars = _checked_window(view["bars"], code, end, PERIOD, cutoff, seq)
@@ -229,7 +241,7 @@ def _frame(frame):
     cutoff = _instant(frame.get("input_cutoff", frame["at"]))
     decision = _instant(frame.get("decision_at", frame["at"]))
     order_at = _instant(frame.get("order_at", frame["at"]))
-    if not start <= cutoff <= decision <= order_at < start + PERIOD:
+    if not start <= cutoff <= decision <= order_at < start + _period(frame):
         raise ValueError("입력 마감과 판단·주문 가능 시각 순서를 확인하세요.")
     views = frame["views"]
     # Old callers supply a complete panel. New callers declare required feeds
@@ -240,6 +252,9 @@ def _frame(frame):
     obs = {}
     for code in sorted(views):
         view = views[code]
+        if frame.get("data_version") == REGULAR and (
+                view.get("data_version") != REGULAR or _period(view) != _period(frame)):
+            raise ValueError("정규장 판단 주기가 다릅니다.")
         if (view["symbol"] != code or view["at"] != frame["at"]
                 or _instant(view.get("input_cutoff", view["at"])) != cutoff
                 or view.get("cutoff_seq") != frame.get("cutoff_seq")):
@@ -252,6 +267,10 @@ def _frame(frame):
         obs[code] = value
     if not obs:
         return None
+    if frame.get("data_version") == REGULAR:
+        # A regular tape is settled by the caller's research ledger. Never
+        # compress a sequence of minute slices to a single first print.
+        return start, obs, set(frame["candidates"]), None
     first = {}
     for tick in frame["ticks"]:
         try:
@@ -273,24 +292,31 @@ def _frame(frame):
     return start, obs, set(frame["candidates"]), tape
 
 
-def _episodes(sessions):
+def _episodes(sessions, regular=False):
     segments, skipped = [], 0
     previous = None
+    interval = None
     for day in sessions:
         segment = []
         universe = None
         for i, frame in enumerate(day):
+            period = _period(frame)
+            if regular != (frame.get("data_version") == REGULAR) or interval not in (None, period):
+                raise ValueError("학습 자료의 주기와 체결 방식이 일치해야 합니다.")
+            interval = period
             when = _instant(frame["at"])
             if previous is not None and when <= previous:
                 raise ValueError("훈련 시점은 중복 없이 시간순이어야 합니다.")
             compressed = _frame(frame)
-            if i and (not compressed or not segment or when - previous != PERIOD
+            if i and (not compressed or not segment or when - previous != period
                       or when.date() != previous.date() or frame["views"].keys() != universe):
                 skipped += 1
                 if len(segment) > 1:
                     segments.append(segment)
                 segment = []
-            if compressed:
+            # Only the terminal auction mark values positions. Intermediate
+            # carry marks must not produce policy updates or actions.
+            if compressed and not (regular and frame.get("auction") and i+1 < len(day)):
                 segment.append(compressed)
             universe = frame["views"].keys()
             previous = when
@@ -356,14 +382,16 @@ def _move(current, following, account, targets, fee, tax, slip=0, receipts=None)
                 reserved=0, positions=positions), gains, len(flows)
 
 
-def _fit(segments, kind, seed, epochs, fee, tax, slip=0):
+def _fit(segments, kind, seed, epochs, fee, tax, slip=0, settle=None):
     rng = random.Random(seed if kind == "trade" else seed ^ 0x4152474F53)
     q = {}
     transitions = fills = 0
     for epoch in range(epochs):
         epsilon = .6 - .5 * epoch / max(1, epochs-1)
-        for segment in segments:
-            account = None
+        account = None
+        for index, segment in enumerate(segments):
+            if settle is None:
+                account = None
             awaiting = set()
             for i, (frame, future) in enumerate(zip(segment, segment[1:])):
                 _, obs, candidates, _ = frame
@@ -385,7 +413,10 @@ def _fit(segments, kind, seed, epochs, fee, tax, slip=0):
                         targets[code] = LIMIT//2 if action == "half" else LIMIT
                     elif trade == "exit":
                         targets[code] = 0
-                nxt, gains, matched = _move(frame, future, account, targets, fee, tax, slip)
+                if settle is None:
+                    nxt, gains, matched = _move(frame, future, account, targets, fee, tax, slip)
+                else:
+                    nxt, gains, matched = settle(frame, future, account, targets)
                 fills += matched
                 if gains is None:
                     # End the simulated segment and wait until the missing feeds
@@ -393,6 +424,20 @@ def _fit(segments, kind, seed, epochs, fee, tax, slip=0):
                     awaiting = nxt["missing"]
                     account = None
                     continue
+                bootstrap = i + 2 < len(segment)
+                if settle is not None and not bootstrap and index+1 < len(segments):
+                    # There is no order at the closing mark. Only positions that
+                    # survived the final execution window earn the overnight gap,
+                    # including unsold residue after a liquidation attempt.
+                    opening = segments[index+1][0]
+                    if opening[0].date() <= future[0].date() or future[1].keys() != opening[1].keys():
+                        raise ValueError("정규장 학습 거래일과 종목 구성을 확인하세요.")
+                    for code, qty in nxt["positions"].items():
+                        gap = qty*(opening[1][code][0] - future[1][code][0])
+                        gains[code] += gap
+                        nxt["equity"] += gap
+                    nxt["peak"] = max(nxt["peak"], nxt["equity"])
+                    future, bootstrap = opening, True
                 updates = {}
                 # A simultaneous batch shares one pre-update value function. Pool rewards
                 # of identical state/action pairs before touching the shared table.
@@ -404,7 +449,7 @@ def _fit(segments, kind, seed, epochs, fee, tax, slip=0):
                     reward = gains[code] * 10000 / account["equity"]
                     if kind == "risk":
                         reward = account_reward
-                    if i + 2 < len(segment):
+                    if bootstrap:
                         next_key, choices = _options(kind, future[1][code], nxt, code,
                                                     code in future[2], fee)
                         if next_key in q:
@@ -423,15 +468,19 @@ def _fit(segments, kind, seed, epochs, fee, tax, slip=0):
     return model, transitions, fills
 
 
-def train(sessions, seed, *, epochs=12, fee_bps=10, tax_bps=20, slippage_bps=0):
+def train(sessions, seed, *, epochs=12, fee_bps=10, tax_bps=20, slippage_bps=0, settle=None):
     """Fit only the supplied training sessions and return portable JSON checkpoints."""
     if (not _integer(seed) or not _integer(epochs, 1) or not _integer(fee_bps)
             or not _integer(tax_bps) or fee_bps+tax_bps > 10000
             or not _integer(slippage_bps) or slippage_bps > 1000):
         raise ValueError("훈련 설정 오류")
-    segments, skipped = _episodes(sessions)
-    trade, transitions, fills = _fit(segments, "trade", seed, epochs, fee_bps, tax_bps, slippage_bps)
-    risk, risk_transitions, risk_fills = _fit(segments, "risk", seed, epochs, fee_bps, tax_bps, slippage_bps)
+    if settle is not None and not callable(settle):
+        raise ValueError("정규장 연구 원장을 확인하세요.")
+    segments, skipped = _episodes(sessions, regular=settle is not None)
+    if settle is not None and skipped:
+        raise ValueError("정규장 학습에는 연속된 관측 자료가 필요합니다.")
+    trade, transitions, fills = _fit(segments, "trade", seed, epochs, fee_bps, tax_bps, slippage_bps, settle)
+    risk, risk_transitions, risk_fills = _fit(segments, "risk", seed, epochs, fee_bps, tax_bps, slippage_bps, settle)
     stats = dict(epochs=epochs, transitions=transitions, risk_transitions=risk_transitions,
                  skipped=skipped, states=len(trade["q"]), risk_states=len(risk["q"]),
                  usable_pairs=sum(len(day)-1 for day in segments), segments=len(segments),
@@ -445,7 +494,8 @@ def replay_step(current, following, account, targets, *, fee_bps, tax_bps, slipp
             or not _integer(slippage_bps) or slippage_bps > 1000):
         raise ValueError("거래비용 설정 오류")
     first, last = _frame(current), _frame(following)
-    if (not first or not last or first[0].date() != last[0].date() or last[0] - first[0] != PERIOD
+    if (not first or not last or first[3] is None or last[3] is None
+            or first[0].date() != last[0].date() or last[0] - first[0] != PERIOD
             or first[1].keys() != last[1].keys() or not set(targets) <= first[1].keys()
             or not set(account["positions"]) <= first[1].keys()
             or not all(_integer(v) and v <= LIMIT for v in targets.values())

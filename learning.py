@@ -1,7 +1,7 @@
 """Seeded offline tabular Q-learning for paper proposals and an independent risk veto.
 
 No orders, remote calls or mutable account handles cross this module's boundary.
-Training uses a small in-memory simulator. Evaluation uses the application's ledger.
+Training and Studio replay share a simulator. The legacy experiment uses its own ledger.
 """
 from datetime import datetime, timedelta
 import hashlib
@@ -159,6 +159,24 @@ def _result(intent, target, reason):
     return dict(intent=intent, target_bps=target, reason=reason)
 
 
+def state_known(model, view, account, candidate, proposal):
+    """Coverage of eligible inferences, excluding invalid or unaffordable risk requests."""
+    validate(model)
+    obs = _observe(view)
+    if obs is None or type(candidate) is not bool or not _account_ok(account, view["symbol"]):
+        return None
+    if model["kind"] == "trade":
+        key, _ = _options("trade", obs, account, view["symbol"], candidate, model["fee_bps"])
+    else:
+        held = account["positions"].get(view["symbol"], 0)
+        target = proposal.get("target_bps")
+        if (proposal.get("intent") != "target" or not _integer(target, 1) or target > LIMIT
+                or not _quantity(account, obs[0], held, target, model["fee_bps"])):
+            return None
+        key = _state(obs, account, held, True)
+    return key in model["q"]
+
+
 def propose(model, view, account, candidate):
     """Read-only greedy inference with no exploration of unavailable actions."""
     validate(model, "trade")
@@ -283,7 +301,7 @@ def _episodes(sessions):
     return segments, skipped
 
 
-def _move(current, following, account, targets, fee, tax):
+def _move(current, following, account, targets, fee, tax, slip=0, receipts=None):
     """Allocate on current closes, then consume the first eligible print in arrival order."""
     _, obs, _, tape = current
     positions = account["positions"].copy()
@@ -299,10 +317,13 @@ def _move(current, following, account, targets, fee, tax):
             free -= qty*price + qty*price*fee//10000
         plans[code] = (qty, bool(target))
     flows = {}
-    for _, code, price, volume in tape:
+    for stamp, code, reference, volume in tape:
         if code not in plans:
             continue
         qty, buy = plans[code]
+        # Apply adverse slippage once, before the affordability check and costs.
+        adjustment = (reference * slip + 9999) // 10000
+        price = reference + adjustment if buy else max(1, reference - adjustment)
         qty = min(qty, volume)
         if buy:
             qty = _affordable(qty, cash, price, fee)
@@ -313,6 +334,11 @@ def _move(current, following, account, targets, fee, tax):
         flows[code] = flow
         cash += flow
         positions[code] = positions.get(code, 0) + (qty if buy else -qty)
+        if receipts is not None:
+            receipts.append(dict(symbol=code, status="filled", side="buy" if buy else "sell",
+                                 qty=qty, price=price, reference=reference, slippage=abs(reference-price)*qty,
+                                 fee=gross*fee//10000, tax=0 if buy else gross*tax//10000,
+                                 occurred=stamp[2].isoformat(), available=stamp[0].isoformat()))
     gains = {}
     exposed = {s for s in positions if positions[s] or account["positions"].get(s, 0)}
     missing = exposed - following[1].keys()
@@ -330,7 +356,7 @@ def _move(current, following, account, targets, fee, tax):
                 reserved=0, positions=positions), gains, len(flows)
 
 
-def _fit(segments, kind, seed, epochs, fee, tax):
+def _fit(segments, kind, seed, epochs, fee, tax, slip=0):
     rng = random.Random(seed if kind == "trade" else seed ^ 0x4152474F53)
     q = {}
     transitions = fills = 0
@@ -359,7 +385,7 @@ def _fit(segments, kind, seed, epochs, fee, tax):
                         targets[code] = LIMIT//2 if action == "half" else LIMIT
                     elif trade == "exit":
                         targets[code] = 0
-                nxt, gains, matched = _move(frame, future, account, targets, fee, tax)
+                nxt, gains, matched = _move(frame, future, account, targets, fee, tax, slip)
                 fills += matched
                 if gains is None:
                     # End the simulated segment and wait until the missing feeds
@@ -397,19 +423,41 @@ def _fit(segments, kind, seed, epochs, fee, tax):
     return model, transitions, fills
 
 
-def train(sessions, seed, *, epochs=12, fee_bps=10, tax_bps=20):
+def train(sessions, seed, *, epochs=12, fee_bps=10, tax_bps=20, slippage_bps=0):
     """Fit only the supplied training sessions and return portable JSON checkpoints."""
     if (not _integer(seed) or not _integer(epochs, 1) or not _integer(fee_bps)
-            or not _integer(tax_bps) or fee_bps+tax_bps > 10000):
+            or not _integer(tax_bps) or fee_bps+tax_bps > 10000
+            or not _integer(slippage_bps) or slippage_bps > 1000):
         raise ValueError("훈련 설정 오류")
     segments, skipped = _episodes(sessions)
-    trade, transitions, fills = _fit(segments, "trade", seed, epochs, fee_bps, tax_bps)
-    risk, risk_transitions, risk_fills = _fit(segments, "risk", seed, epochs, fee_bps, tax_bps)
+    trade, transitions, fills = _fit(segments, "trade", seed, epochs, fee_bps, tax_bps, slippage_bps)
+    risk, risk_transitions, risk_fills = _fit(segments, "risk", seed, epochs, fee_bps, tax_bps, slippage_bps)
     stats = dict(epochs=epochs, transitions=transitions, risk_transitions=risk_transitions,
                  skipped=skipped, states=len(trade["q"]), risk_states=len(risk["q"]),
                  usable_pairs=sum(len(day)-1 for day in segments), segments=len(segments),
                  fills=fills, risk_fills=risk_fills)
     return dict(model=trade, risk_model=risk, stats=stats)
+
+
+def replay_step(current, following, account, targets, *, fee_bps, tax_bps, slippage_bps):
+    """Same cash, participation cap and execution logic as training, plus paper receipts."""
+    if (not _integer(fee_bps) or not _integer(tax_bps) or fee_bps + tax_bps > 10000
+            or not _integer(slippage_bps) or slippage_bps > 1000):
+        raise ValueError("거래비용 설정 오류")
+    first, last = _frame(current), _frame(following)
+    if (not first or not last or first[0].date() != last[0].date() or last[0] - first[0] != PERIOD
+            or first[1].keys() != last[1].keys() or not set(targets) <= first[1].keys()
+            or not set(account["positions"]) <= first[1].keys()
+            or not all(_integer(v) and v <= LIMIT for v in targets.values())
+            or not all(_account_ok(account, symbol) for symbol in first[1])
+            or account["reserved"] or account["open_orders"]
+            or account["equity"] != account["cash"] + sum(first[1][code][0] * qty
+                                                          for code, qty in account["positions"].items())):
+        raise ValueError("재생 구간과 계좌 상태를 확인하세요.")
+    receipts = []
+    updated, gains, _ = _move(first, last, account, targets, fee_bps, tax_bps, slippage_bps, receipts)
+    updated["open_orders"] = []
+    return updated, gains, receipts
 
 
 def _example():

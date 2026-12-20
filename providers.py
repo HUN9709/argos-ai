@@ -1,5 +1,5 @@
 """Selection-only model adapters. Offline simulation never calls the network function."""
-from http.client import HTTPSConnection, HTTPException
+from http.client import HTTPSConnection, HTTPConnection, HTTPException
 import hashlib
 import json
 import os
@@ -19,6 +19,9 @@ MODELS = {"openai": "gpt-4.1-mini-2025-04-14", "anthropic": "claude-haiku-5-5"}
 HOSTS = {"openai": ("api.openai.com", "/v1/responses", "OPENAI_API_KEY"),
          "anthropic": ("api.anthropic.com", "/v1/messages", "ANTHROPIC_API_KEY")}
 MAX_RESPONSE = 128 * 1024
+DESKTOP = {"openai": "gpt-5.4-mini-2026-03-17", "anthropic": "claude-haiku-5-5"}
+RATES = {"openai": (.75, 4.50), "anthropic": (.10, .50)}  # nominal input/output USD per million
+OLLAMA = "qwen3:4b"
 
 
 def recipe(provider, version, *, online=False):
@@ -75,18 +78,42 @@ def _unique(pairs):
     return result
 
 
-def fetch_once(spec, event, *, send=False, connection=HTTPSConnection):
-    """One explicit, bounded research call. No provider fallback, tools, redirects or retries."""
-    provider = spec["provider"]
-    if send is not True or spec != recipe(provider, spec["version"], online=True):
-        raise ValueError("해당 공급자에 대한 외부 전송을 명시해야 합니다.")
-    host, path, variable = HOSTS[provider]
-    key = os.environ.get(variable, "")
-    if not key or not key.isascii() or not key.isprintable() or " " in key:
-        raise ValueError("지정한 공급자의 API 키 환경변수를 확인하세요.")
+def desktop_recipe(provider):
+    """Keep existing CLI replay identities stable. Desktop keys never enter os.environ."""
+    return dict(recipe(provider, 1, online=True), model=DESKTOP[provider], client="newsroom.v1")
+
+
+def usage(provider, data):
+    """List-price estimate only. Never infer zero charges from missing or invalid token data."""
+    fields = ("prompt_eval_count", "eval_count") if provider == "ollama" else ("input_tokens", "output_tokens")
+    counts = [data.get(k) for k in fields] if isinstance(data, dict) else []
+    if len(counts) != 2 or any(type(value) is not int or not 0 <= value <= 10**6 for value in counts):
+        return {}
+    fee = sum(n*p for n, p in zip(counts, RATES.get(provider, (0, 0)))) / 10**6
+    return dict(input_tokens=counts[0], output_tokens=counts[1], cost_usd=round(fee, 9))
+
+
+def _public(event):
     fields = {k: event[k] for k in ("symbol", "kind", "title", "occurred")}
     content = json.dumps(fields, ensure_ascii=False)
-    if len(content) > 2048 or key in content:
+    if len(content) > 2048:
+        raise ValueError("전송할 공개 자료의 길이를 확인하세요.")
+    return content
+
+
+def fetch_once(spec, event, *, send=False, connection=HTTPSConnection, credential=None, meter=None):
+    """One explicit, bounded research call. No provider fallback, tools, redirects or retries."""
+    provider = spec["provider"]
+    desktop = "client" in spec
+    expected = desktop_recipe(provider) if desktop else recipe(provider, spec["version"], online=True)
+    if send is not True or spec != expected:
+        raise ValueError("해당 공급자에 대한 외부 전송을 명시해야 합니다.")
+    host, path, variable = HOSTS[provider]
+    key = credential if desktop else os.environ.get(variable, "")
+    if not isinstance(key, str) or not key or not key.isascii() or not key.isprintable() or " " in key:
+        raise ValueError("지정한 공급자의 API 키 환경변수를 확인하세요.")
+    content = _public(event)
+    if key in content:
         raise ValueError("전송할 공개 자료의 길이 또는 내용을 확인하세요.")
     headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
     if provider == "openai":
@@ -109,10 +136,48 @@ def fetch_once(spec, event, *, send=False, connection=HTTPSConnection):
             return None, "timeout"
         if len(raw) > MAX_RESPONSE:
             return None, "format"
-        payload = extract(provider, json.loads(raw, object_pairs_hook=_unique), spec["model"])
+        response_data = json.loads(raw, object_pairs_hook=_unique)
+        if meter is not None and type(response_data) is dict:
+            meter.update(usage(provider, response_data.get("usage")))
+        payload = extract(provider, response_data, spec["model"])
         if key in payload:
             return None, "format"
         return payload, None
+    except TimeoutError:
+        return None, "timeout"
+    except (HTTPException, OSError):
+        return None, "provider"
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return None, "format"
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def ollama_once(event, *, send=False, connection=HTTPConnection, meter=None):
+    """One preinstalled local model. Never install, redirect or fall back to a hosted service."""
+    if send is not True:
+        raise ValueError("로컬 분석을 직접 선택하세요.")
+    body = dict(model=OLLAMA, stream=False, system=PROMPT, prompt=_public(event),
+                format="json", think=False, options=dict(num_predict=512, temperature=0))
+    conn = None
+    try:
+        conn = connection("127.0.0.1", 11434, timeout=30)
+        conn.request("POST", "/api/generate", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            return None, "provider"
+        raw = response.read(MAX_RESPONSE+1)
+        if len(raw) > MAX_RESPONSE:
+            return None, "format"
+        data = json.loads(raw, object_pairs_hook=_unique)
+        raw = data["response"]
+        if (data["model"] != OLLAMA or data["done"] is not True or data.get("done_reason") != "stop"
+                or not isinstance(raw, str) or not 0 < len(raw) <= 4096 or data.get("tool_calls")):
+            return None, "format"
+        if meter is not None:
+            meter.update(usage("ollama", data))
+        return raw, None
     except TimeoutError:
         return None, "timeout"
     except (HTTPException, OSError):

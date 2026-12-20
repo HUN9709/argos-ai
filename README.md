@@ -1,5 +1,11 @@
 # ARGOS · argos-ai · 종목 선정 비교와 매매·위험 정책 학습
 
+## 5.4 G · 학습 실험실
+
+[learning.py](learning.py)의 `train`과 `replay_step`은 동일한 모의 체결 규칙을 쓴다. 훈련에 쓰는 `slippage_bps`의 기본값은 기존 실험을 재현할 수 있게 0으로 유지했다. 학습 실험실에서 이 값을 바꾸면 훈련과 평가에 똑같이 적용한다. 비용, 훈련 시드, 기간 분리, 주문 차단과 버전 관리는 상위 ARGOS의 `RL_STUDIO.md`를 참고한다.
+
+`python -m unittest test_studio_learning`으로 API 키 없이 [독립 시험](test_studio_learning.py)을 진행할 수 있다.
+
 ## 4.5.3~4.5.4 로컬 모의 대화
 
 [memory.py](memory.py)는 한글 예문으로 조사 초안과 근거가 있는 기억 후보를 만들고, 대화 예산과 요약 범위를 계산한다. `python -B -m unittest test_memory -v`로 [독립 시험](test_memory.py)을 실행한다. 키·외부 모델·시세 계정이 필요 없다.
@@ -77,3 +83,7 @@ python -B replay.py
 `training_rows()`는 예측 종료 가격을 학습에 사용하는 경우를 가정한다. 검증 시작이 100초라면 종료 시각이 100초에 걸리는 표본도 제외한다. 예측이 99초에 끝나도 정답을 101초에 알았다면 제외한다. 예제에서 남는 학습 표본은 80초에 시작해 98초에 끝나고 99초에 확인된 한 건이다.
 
 [테스트](test_replay.py)는 미래 점수 변경, 입력 순서와 동점, 시세 누락·지연·거래정지, 비용을 포함한 잔고 부족, 계좌 분리, 시간순 분리와 동일 입력 재생을 검사한다.
+
+## F · 뉴스 분석용 모델
+
+[providers.py](providers.py)의 `desktop_recipe()`는 앱의 고정 GPT 및 Claude 모델을 기존 CLI 재생과 구분한다. `fetch_once()`는 사용자 확인을 거쳐 주입한 데스크톱 자격으로 제목 한 건만 전송한다. `ollama_once()`는 이 PC의 `qwen3:4b`만 호출한다. 자동 설치·재시도·대체 호출은 없다. 테스트는 `python -B -m unittest test_newsroom_providers`로 실행한다. 실제 키와 네트워크는 필요 없다.

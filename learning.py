@@ -25,23 +25,28 @@ def _integer(value, minimum=0):
 
 
 def _instant(value):
-    when = datetime.fromisoformat(value)
-    if when.utcoffset() != timedelta(hours=9) or when.isoformat(timespec="seconds") != value:
-        raise ValueError("한국 시간 초 단위 시각이 필요합니다.")
-    return when
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?\+09:00", value):
+        raise ValueError("한국 표준시를 사용하세요.")
+    return datetime.fromisoformat(value)
 
 
-def _checked_window(rows, code, end, step):
+def _checked_window(rows, code, end, step, cutoff, cutoff_seq):
     if not isinstance(rows, list) or len(rows) < 3:
         raise ValueError
     window = rows[-3:]
     for i, bar in enumerate(window):
         when = end - step * (2-i)
+        available = _instant(bar["available"])
+        seq = bar.get("ingest_seq")
         if (bar.get("confirmed") is not True or bar.get("kind") != "bar"
                 or bar.get("market") != "KRX" or bar.get("symbol") != code
                 or bar.get("day") != end.date().isoformat() or when.date() != end.date()
-                or bar.get("occurred") != when.isoformat()
-                or not when <= _instant(bar["collected"]) <= _instant(bar["available"]) <= end
+                or _instant(bar["occurred"]) != when
+                or not when <= _instant(bar["collected"]) <= available <= cutoff
+                or ("ingest_seq" in bar and not _integer(seq))
+                or (available == cutoff and cutoff_seq is not None
+                    and (not _integer(seq) or seq > cutoff_seq))
                 or not _integer(bar["close"], 1) or not _integer(bar["volume"])):
             raise ValueError
     return window
@@ -51,11 +56,14 @@ def _observe(view):
     """Retain only point-in-time features, never an ID, future price or selector score."""
     try:
         code, end = view["symbol"], _instant(view["at"])
-        if (not re.fullmatch(r"[0-9]{6}", code) or end.minute % 5 or end.second
+        cutoff = _instant(view.get("input_cutoff", view["at"]))
+        seq = view.get("cutoff_seq")
+        if (not re.fullmatch(r"[0-9]{6}", code) or end.minute % 5 or end.second or end.microsecond
+                or not end <= cutoff < end + PERIOD or (seq is not None and not _integer(seq))
                 or view["ready"] is not True):
             return None
-        bars = _checked_window(view["bars"], code, end, PERIOD)
-        minutes = _checked_window(view["minutes"], code, end, timedelta(minutes=1))
+        bars = _checked_window(view["bars"], code, end, PERIOD, cutoff, seq)
+        minutes = _checked_window(view["minutes"], code, end, timedelta(minutes=1), cutoff, seq)
         price, last = bars[-1]["close"], bars[-2]["close"]
         if minutes[-1]["close"] != price:
             return None
@@ -200,12 +208,28 @@ def reduce_risk(risk_model, view, account, proposal):
 def _frame(frame):
     """Validate and compress a training frame before repeating any episodes."""
     start = _instant(frame["at"])
+    cutoff = _instant(frame.get("input_cutoff", frame["at"]))
+    decision = _instant(frame.get("decision_at", frame["at"]))
+    order_at = _instant(frame.get("order_at", frame["at"]))
+    if not start <= cutoff <= decision <= order_at < start + PERIOD:
+        raise ValueError("입력 마감과 판단·주문 가능 시각 순서를 확인하세요.")
     views = frame["views"]
+    # Old callers supply a complete panel. New callers declare required feeds
+    # before the session and may omit individual optional observations.
+    required = set(frame.get("required", views))
+    if not required.issubset(views):
+        raise ValueError("모집단 밖의 필수 관찰 종목입니다.")
     obs = {}
     for code in sorted(views):
         view = views[code]
+        if (view["symbol"] != code or view["at"] != frame["at"]
+                or _instant(view.get("input_cutoff", view["at"])) != cutoff
+                or view.get("cutoff_seq") != frame.get("cutoff_seq")):
+            return None
+        if view.get("ready") is False and code not in required:
+            continue
         value = _observe(view)
-        if not value or view["symbol"] != code or view["at"] != frame["at"]:
+        if not value:
             return None
         obs[code] = value
     if not obs:
@@ -217,11 +241,12 @@ def _frame(frame):
             occurred, collected, available = (_instant(tick[k]) for k in ("occurred","collected","available"))
             if (code not in obs or tick["kind"] != "tick" or tick["source"] != "stream"
                     or tick["market"] != "KRX" or tick["day"] != frame["at"][:10]
-                    or not start < occurred <= collected <= available < start + PERIOD
+                    or not order_at < occurred <= collected <= available < start + PERIOD
                     or not _integer(tick["price"], 1) or not _integer(tick["volume"], 1)
+                    or ("ingest_seq" in tick and not _integer(tick["ingest_seq"]))
                     or not _integer(tick["seq"], 1) or not isinstance(tick["id"], str) or not tick["id"]):
                 continue
-            key = (available, occurred, tick["seq"], tick["id"])
+            key = (available, tick.get("ingest_seq", -1), occurred, tick["seq"], tick["id"])
             if code not in first or key < first[code][0]:
                 first[code] = key, tick["price"], tick["volume"]
         except (TypeError, KeyError, ValueError):
@@ -235,19 +260,21 @@ def _episodes(sessions):
     previous = None
     for day in sessions:
         segment = []
+        universe = None
         for i, frame in enumerate(day):
             when = _instant(frame["at"])
             if previous is not None and when <= previous:
                 raise ValueError("훈련 시점은 중복 없이 시간순이어야 합니다.")
             compressed = _frame(frame)
             if i and (not compressed or not segment or when - previous != PERIOD
-                      or when.date() != previous.date() or compressed[1].keys() != segment[-1][1].keys()):
+                      or when.date() != previous.date() or frame["views"].keys() != universe):
                 skipped += 1
                 if len(segment) > 1:
                     segments.append(segment)
                 segment = []
             if compressed:
                 segment.append(compressed)
+            universe = frame["views"].keys()
             previous = when
         if len(segment) > 1:
             segments.append(segment)
@@ -287,7 +314,15 @@ def _move(current, following, account, targets, fee, tax):
         cash += flow
         positions[code] = positions.get(code, 0) + (qty if buy else -qty)
     gains = {}
+    exposed = {s for s in positions if positions[s] or account["positions"].get(s, 0)}
+    missing = exposed - following[1].keys()
+    if missing:
+        # We can know a fill without knowing its next valuation. Record that
+        # exposure but never compute a reward or reuse an old closing price.
+        return dict(missing=missing), None, len(flows)
     for code, value in obs.items():
+        if code not in following[1]:
+            continue
         gains[code] = (flows.get(code, 0) + positions.get(code, 0)*following[1][code][0]
                        - account["positions"].get(code, 0)*value[0])
     equity = account["equity"] + sum(gains.values())
@@ -302,10 +337,15 @@ def _fit(segments, kind, seed, epochs, fee, tax):
     for epoch in range(epochs):
         epsilon = .6 - .5 * epoch / max(1, epochs-1)
         for segment in segments:
-            account = dict(cash=INITIAL_CASH, available=INITIAL_CASH, equity=INITIAL_CASH,
-                           peak=INITIAL_CASH, reserved=0, positions={})
+            account = None
+            awaiting = set()
             for i, (frame, future) in enumerate(zip(segment, segment[1:])):
                 _, obs, candidates, _ = frame
+                if account is None:
+                    if not awaiting.issubset(obs):
+                        continue
+                    account = dict(cash=INITIAL_CASH, available=INITIAL_CASH, equity=INITIAL_CASH,
+                                   peak=INITIAL_CASH, reserved=0, positions={})
                 picks, targets = {}, {}
                 for code, value in obs.items():
                     candidate = code in candidates
@@ -321,12 +361,20 @@ def _fit(segments, kind, seed, epochs, fee, tax):
                         targets[code] = 0
                 nxt, gains, matched = _move(frame, future, account, targets, fee, tax)
                 fills += matched
+                if gains is None:
+                    # End the simulated segment and wait until the missing feeds
+                    # return. The prior account must not provide a bootstrap value.
+                    awaiting = nxt["missing"]
+                    account = None
+                    continue
                 updates = {}
                 # A simultaneous batch shares one pre-update value function. Pool rewards
                 # of identical state/action pairs before touching the shared table.
                 drawdown = account["equity"]/account["peak"] - nxt["equity"]/nxt["peak"]
                 account_reward = sum(gains.values()) * 10000 / account["equity"] - 10000 * max(0, drawdown)
                 for code, (key, action) in picks.items():
+                    if code not in gains:
+                        continue
                     reward = gains[code] * 10000 / account["equity"]
                     if kind == "risk":
                         reward = account_reward
@@ -340,6 +388,8 @@ def _fit(segments, kind, seed, epochs, fee, tax):
                 for (key, action), values in updates.items():
                     q[key][action] += ALPHA * (math.fsum(values)/len(values) - q[key][action])
                 account = nxt
+    if not transitions:
+        raise ValueError("보상을 계산할 수 있는 연속 훈련 관찰이 없습니다.")
     fixed = {key: {a: round(v * Q_SCALE) for a, v in row.items()} for key, row in q.items()}
     model = dict(version=VERSION, kind=kind, seed=seed, fee_bps=fee, tax_bps=tax, q=fixed)
     model["digest"] = _digest(model)

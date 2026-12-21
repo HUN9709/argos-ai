@@ -17,3 +17,22 @@ local/
 build/
 dist/
 Argos.exe
+
+# Local weights, checkpoints and policy exports
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.h5
+*.keras
+*.gguf
+*.pkl
+*.joblib
+*.policy.json
+*.weights
+pytorch_model*.bin
+rl-models/
+checkpoints/
+argos-rl/
+argos-rl-*.json

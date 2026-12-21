@@ -1,5 +1,11 @@
 # ARGOS · argos-ai · 종목 선정 비교와 매매·위험 정책 학습
 
+## 4.6-M · PPO와 Recurrent PPO
+
+[훈련 진입점](rl_train.py)은 [확정 봉과 독립 원장](rl_market.py), [PyTorch 정책](rl_ppo.py)을 결합한다. 종목별 확정 시세와 선택한 Kronos 예측을 공유한다. 학습은 정책별로 순서대로 진행하고, 검증은 같은 후속 거래일에 현금·보유·고정 규칙과 비교한다. 매일 같은 가상 원금으로 시작한다. 주문이나 증권사 연결은 없다.
+
+정책의 은닉층 폭은 32(기본), 128, 256 중 선택한다. 전용 환경에서 `python -B -m unittest test_rl_train`으로 학습과 복구를 확인한다. PyTorch가 없는 환경에서는 모델 계산 시험만 건너뛴다. 기본 앱이 사용하는 Q 정책은 별도 경로를 유지한다. [구현 규약](DEVELOPMENT.md)과 [시험 시나리오](SCENARIOS.md)에 모델 크기와 입력·복구 조건을 기록했다.
+
 ## J·K · 정규장 학습
 
 `argos.regular_tape.v1`은 매일 최소 15분을 관측한 뒤 1·5·15·30분 중 한 주기로 판단한다. [학습기](learning.py)는 각 시점에 확정된 5분봉 3개와 1분봉 3개를 읽는다. 1분마다 판단할 때는 그 시점까지의 15분을 5분씩 묶는다. 정규장 학습은 `train(..., settle=...)`에 통합 앱의 분할 체결 함수를 전달해야 하며 기존 단일 체결용 `replay_step`은 정규장 자료를 거부한다. `python -B -m unittest test_regular_learning -v`로 [주기와 체결 분리](test_regular_learning.py)를 시험한다.

@@ -1,0 +1,5 @@
+[project]
+name = "argos-ai"
+dynamic = ["version"]
+requires-python = ">=3.13,<3.14"
+dependencies = []

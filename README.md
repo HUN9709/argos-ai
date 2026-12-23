@@ -1,5 +1,13 @@
 # ARGOS · argos-ai · 종목 선정 비교와 매매·위험 정책 학습
 
+## Python 환경
+
+[기준 버전](.python-version)은 Windows x64 CPython 3.13.9이며 [지원 범위](pyproject.toml)는 3.13이다. 저장소 루트에서 PowerShell 7으로 `.\setup.ps1`을 실행하면 [기본 의존성](requirements.txt)을 새 `.venv`에 설치하고 검사한다. 다른 인터프리터는 `-PythonExe D:\Python313\python.exe`로 지정한다. 기존 경로는 변경하지 않는다. 별도 경로는 `-Environment D:\venvs\argos-ai`, 오프라인 휠 폴더는 `-Wheelhouse D:\wheels`로 선택한다.
+
+스크립트를 실행할 수 없다면 `py -3.13 -m venv .venv` 후 `.\.venv\Scripts\python.exe -m pip install -r requirements.txt`를 실행한다. 아래 예시의 `python` 자리에 가상환경의 `.\.venv\Scripts\python.exe`를 사용한다.
+
+학습 환경은 `.\setup.ps1 -Profile cpu` 또는 `.\setup.ps1 -Profile cu128`로 따로 만든다. 생성된 `.venv-cpu` 또는 `.venv-cu128`의 Python으로 학습·시험을 실행한다. 모델 파일은 설치 대상에서 제외된다. 직접 설치한다면 새 가상환경에서 [공통 패키지](requirements-rl.txt)를 먼저 설치한 뒤 [CPU](requirements-rl-cpu.txt) 또는 [CUDA 12.8](requirements-rl-cu128.txt) 중 한 파일만 선택해 별도 `pip install -r` 명령으로 설치한다. PyTorch 전용 인덱스와 PyPI 설치를 분리한다.
+
 ## 4.6-M · PPO와 Recurrent PPO
 
 [훈련 진입점](rl_train.py)은 [확정 봉과 독립 원장](rl_market.py), [PyTorch 정책](rl_ppo.py)을 결합한다. 종목별 확정 시세와 선택한 Kronos 예측을 공유한다. 학습은 정책별로 순서대로 진행하고, 검증은 같은 후속 거래일에 현금·보유·고정 규칙과 비교한다. 매일 같은 가상 원금으로 시작한다. 주문이나 증권사 연결은 없다.
@@ -63,7 +71,7 @@ python -B -m unittest discover
 
 시점별로 어떤 정보를 사용했고 어떤 주문이 체결됐는지 확인하는 **한 번의 모의 판단**이다. 가격 점수와 LLM 점수는 순위 비교용으로 임의 지정했다. 실제 시세, AI 서비스, 증권사 호출, 학습, 수익률 측정은 없다.
 
-이 저장소의 루트에서 Python 3.8 이상으로 실행한다. 통합 프로젝트에서는 `modules/argos-ai`가 이 위치다. 다른 모듈이나 외부 패키지가 필요 없다.
+이 저장소의 루트에서 [위에서 준비한 Python](#python-환경)으로 실행한다. 통합 프로젝트에서는 `modules/argos-ai`가 이 위치다. 다른 모듈이나 외부 패키지가 필요 없다.
 
 ```powershell
 python -B run.py

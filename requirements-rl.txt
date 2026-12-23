@@ -1,0 +1,15 @@
+# PyPI wheels for the Windows PyTorch worker, installed before the torch index.
+numpy==2.3.5
+psutil==7.1.3
+setuptools==80.9.0
+filelock==4.7.0
+typing-extensions==4.16.0
+sympy==1.14.0
+mpmath==1.3.0
+networkx==3.7
+jinja2==3.1.6
+MarkupSafe==3.0.4
+fsspec==2026.9.0
+safetensors==0.6.2
+# Imported by safetensors.torch even when pip check reports no missing dependency.
+packaging==26.4
